@@ -16,7 +16,7 @@ from engine.logger import logger, recent_logs
 from engine.risk_manager import risk_manager
 from engine.security import pin_limiter, pin_matches
 from engine.shared import save_strategy_state
-from engine.state import ConfigModel, get_cipher, state
+from engine.state import ConfigModel, get_cipher, open_secret, seal_secret, state
 from engine.trades import decide_trade
 from engine.ws_manager import broadcast_state, ws_manager
 
@@ -47,11 +47,16 @@ def verify_pin(request: Request, x_auth_pin: str = Header(None)):
     check_pin(request.client.host if request.client else "unknown", x_auth_pin)
 
 
+SEALED_FIELDS = (
+    "api_key", "secret_key", "ai_api_key", "ai_fallback_api_key", "gemini_api_key", "groq_api_key", "discord_bot_token",
+)
+
+
 def reencrypt(token: str, old_pin: str, new_pin: str) -> str:
     """Moves a stored secret to a new PIN. Raises if the old PIN cannot open it."""
     if not token:
         return token
-    return get_cipher(new_pin).encrypt(get_cipher(old_pin).decrypt(token.encode())).decode()
+    return seal_secret(open_secret(token, old_pin), new_pin)
 
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -119,7 +124,7 @@ async def update_config(cfg: ConfigModel):
         # Stored keys are encrypted with the PIN; without this the next restart could not read them
         stored = await load_config_item("risk_config") or {}
         try:
-            for field in ("api_key", "secret_key", "ai_api_key", "ai_fallback_api_key"):
+            for field in SEALED_FIELDS:
                 rekeyed[field] = reencrypt(stored.get(field, ""), old_pin, new_pin)
         except Exception:
             raise HTTPException(status_code=409, detail="Stored keys do not open with the current PIN. PIN not changed.")
@@ -186,10 +191,7 @@ async def update_config(cfg: ConfigModel):
 
     if cfg.discord_bot_token:
         state.discord_bot_token = cfg.discord_bot_token.strip()
-        cfg_dict["discord_bot_token"] = state.discord_bot_token
-    else:
-        state.discord_bot_token = saved_cfg.get("discord_bot_token", state.discord_bot_token)
-        cfg_dict["discord_bot_token"] = state.discord_bot_token
+    cfg_dict["discord_bot_token"] = seal_secret(state.discord_bot_token, new_pin)
 
     if cfg.discord_channel_id:
         state.discord_channel_id = cfg.discord_channel_id.strip()
@@ -244,12 +246,9 @@ async def update_config(cfg: ConfigModel):
     # Legacy variables
     if cfg.gemini_api_key:
         state.gemini_api_key = cfg.gemini_api_key.strip()
-        cfg_dict["gemini_api_key"] = state.gemini_api_key
         if state.ai_provider == "google" and not getattr(cfg, "ai_api_key", None):
             state.ai_api_key = state.gemini_api_key
-    else:
-        state.gemini_api_key = saved_cfg.get("gemini_api_key", state.gemini_api_key)
-        cfg_dict["gemini_api_key"] = state.gemini_api_key
+    cfg_dict["gemini_api_key"] = seal_secret(state.gemini_api_key, new_pin)
 
     state.gemini_model = cfg.gemini_model.strip() if cfg.gemini_model else "gemini-3.1-flash"
     cfg_dict["gemini_model"] = state.gemini_model
@@ -263,12 +262,9 @@ async def update_config(cfg: ConfigModel):
 
     if getattr(cfg, "groq_api_key", None):
         state.groq_api_key = cfg.groq_api_key.strip()
-        cfg_dict["groq_api_key"] = state.groq_api_key
         if state.ai_fallback_provider == "groq" and not getattr(cfg, "ai_fallback_api_key", None):
             state.ai_fallback_api_key = state.groq_api_key
-    else:
-        state.groq_api_key = saved_cfg.get("groq_api_key", state.groq_api_key)
-        cfg_dict["groq_api_key"] = state.groq_api_key
+    cfg_dict["groq_api_key"] = seal_secret(state.groq_api_key, new_pin)
 
     candidate_groq_model = cfg.groq_model.strip() if getattr(cfg, "groq_model", None) else ""
     if candidate_groq_model and "gemini" not in candidate_groq_model.lower():

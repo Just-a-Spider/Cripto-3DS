@@ -26,6 +26,19 @@ def get_cipher(pin: str) -> Fernet:
     return Fernet(key)
 
 
+def seal_secret(value: str, pin: str) -> str:
+    return get_cipher(pin).encrypt(value.encode()).decode() if value else ""
+
+
+def is_sealed(stored: str) -> bool:
+    return stored.startswith("gAAAA")  # Every Fernet token starts with this version prefix
+
+
+def open_secret(stored: str, pin: str) -> str:
+    """Decrypts a stored secret. Values saved in plain text by older versions are returned as they are."""
+    return get_cipher(pin).decrypt(stored.encode()).decode() if is_sealed(stored) else stored
+
+
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 env_candidates = [
     os.path.join(PROJECT_DIR, ".env"),

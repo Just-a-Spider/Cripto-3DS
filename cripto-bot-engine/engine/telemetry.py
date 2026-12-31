@@ -1,8 +1,10 @@
 import asyncio
 import json
+import re
 
 from engine.db import load_config_item, save_config_item
 from engine.logger import logger
+from engine.security import pin_limiter, pin_matches
 from engine.shared import save_strategy_state
 from engine.state import state
 from engine.trades import decide_trade
@@ -13,6 +15,7 @@ async def start_3ds_tcp_server(host: str = "0.0.0.0", port: int = 7343):
     async def handle_3ds_client(reader, writer):
         addr = writer.get_extra_info("peername")
         logger.info(f"3DS Client connected from {addr}")
+        client_host = addr[0] if addr else "unknown"
         client_auth = {"authenticated": False}
         auth_event = asyncio.Event()
 
@@ -26,11 +29,16 @@ async def start_3ds_tcp_server(host: str = "0.0.0.0", port: int = 7343):
                 if not cmd:
                     continue
 
-                logger.info(f"3DS Command received: {cmd}")
+                logger.info(f"3DS Command received: {re.split(r'[ |]', cmd)[0][:20]}")  # Never the PIN
+
+                if pin_limiter.is_locked(client_host):
+                    writer.write(b"AUTH_FAIL\n")
+                    await writer.drain()
+                    break
 
                 if cmd.startswith("AUTH "):
                     pin = cmd.split(" ")[1] if len(cmd.split(" ")) > 1 else ""
-                    if pin == state.auth_pin:
+                    if pin_matches(pin, state.auth_pin):
                         client_auth["authenticated"] = True
                         auth_event.set()
                         writer.write(b"AUTH_OK\n")
@@ -38,6 +46,7 @@ async def start_3ds_tcp_server(host: str = "0.0.0.0", port: int = 7343):
                     else:
                         writer.write(b"AUTH_FAIL\n")
                         logger.warning("3DS Client authentication failed (invalid PIN)")
+                        pin_limiter.record_failure(client_host)
                     await writer.drain()
                     continue
 
@@ -47,11 +56,12 @@ async def start_3ds_tcp_server(host: str = "0.0.0.0", port: int = 7343):
                 provided_pin = None
 
                 if len(parts) == 2:
-                    if parts[1] == state.auth_pin:
+                    if pin_matches(parts[1], state.auth_pin):
                         provided_pin = parts[1]
                     else:
                         if action in ["EMERGENCY_STOP", "PAUSE", "TOGGLE_DCA", "FORCE_EVALUATE", "APPROVE", "REJECT"]:
                             logger.warning(f"Invalid PIN provided for action {action}")
+                            pin_limiter.record_failure(client_host)
                             writer.write(b"AUTH_FAIL\n")
                             await writer.drain()
                             continue
@@ -60,14 +70,15 @@ async def start_3ds_tcp_server(host: str = "0.0.0.0", port: int = 7343):
                 elif len(parts) >= 3:
                     param = parts[1]
                     provided_pin = parts[2]
-                    if provided_pin != state.auth_pin:
-                        logger.warning(f"Invalid PIN for action {action}|{param}")
+                    if not pin_matches(provided_pin, state.auth_pin):
+                        logger.warning(f"Invalid PIN for action {action}")
+                        pin_limiter.record_failure(client_host)
                         writer.write(b"AUTH_FAIL\n")
                         await writer.drain()
                         continue
 
                 # Enforce authentication either via session or per-action PIN payload
-                if provided_pin == state.auth_pin:
+                if provided_pin is not None and pin_matches(provided_pin, state.auth_pin):
                     client_auth["authenticated"] = True
                     auth_event.set()
 

@@ -121,3 +121,74 @@ async def test_run_tests_endpoint_uses_real_suite_without_credentials(async_clie
     assert data["status"] == "success" and data["passed"] == 12
     assert "tests" in seen["args"]
     assert "BINANCE_API_KEY" not in seen["env"] and seen["env"]["CRIPTO_SKIP_DOTENV"] == "1"
+
+
+async def test_ai_routes_share_the_pin_lockout():
+    from httpx import ASGITransport, AsyncClient
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for _ in range(5):
+            assert (await client.get("/api/ai/sessions", headers={"X-Auth-PIN": "wrong"})).status_code == 401
+        assert (await client.get("/api/ai/sessions", headers={"X-Auth-PIN": state.auth_pin})).status_code == 429
+
+
+async def test_plain_text_keys_are_encrypted_at_boot_and_follow_the_pin():
+    from engine.api_routes import SEALED_FIELDS, reencrypt
+    from engine.db import load_config_item, save_config_item
+    from engine.state import is_sealed, open_secret
+    from main import load_secret
+
+    state.auth_pin = "1234"
+    await save_config_item("risk_config", {"gemini_api_key": "AIzaPlain", "tp_percent": 4.0})
+    cfg = await load_config_item("risk_config")
+    assert await load_secret(cfg, "gemini_api_key", "GEMINI_API_KEY") == "AIzaPlain"
+
+    saved = await load_config_item("risk_config")
+    assert is_sealed(saved["gemini_api_key"]) and saved["tp_percent"] == 4.0
+    assert await load_secret(saved, "gemini_api_key", "GEMINI_API_KEY") == "AIzaPlain"  # Next boot
+
+    assert {"gemini_api_key", "groq_api_key", "discord_bot_token"} <= set(SEALED_FIELDS)
+    assert open_secret(reencrypt(saved["gemini_api_key"], "1234", "longer-pin"), "longer-pin") == "AIzaPlain"
+    assert open_secret(reencrypt("AIzaPlain", "1234", "longer-pin"), "longer-pin") == "AIzaPlain"
+
+
+async def test_undecryptable_key_falls_back_to_the_environment(monkeypatch):
+    from engine.state import seal_secret
+    from main import load_secret
+
+    state.auth_pin = "1234"
+    monkeypatch.setenv("GEMINI_API_KEY", "from-env")
+    assert await load_secret({"gemini_api_key": seal_secret("x", "other")}, "gemini_api_key", "GEMINI_API_KEY") == "from-env"
+
+
+async def test_database_is_private():
+    import os
+
+    from engine import db
+
+    await db.init_db()
+    assert os.stat(db.DB_PATH).st_mode & 0o077 == 0
+
+
+async def test_3ds_port_locks_out_and_never_logs_the_pin(caplog):
+    import asyncio
+
+    from engine.telemetry import start_3ds_tcp_server
+
+    state.auth_pin, state.is_active = "secret-pin", True
+    server = asyncio.create_task(start_3ds_tcp_server(host="127.0.0.1", port=7398))
+    await asyncio.sleep(0.1)
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", 7398)
+        for guess in ("AUTH bad-guess", "PAUSE|bad-guess", "PAUSE|x|bad-guess", "AUTH bad-guess", "AUTH bad-guess"):
+            writer.write(f"{guess}\n".encode())
+            assert await reader.readline() == b"AUTH_FAIL\n"
+        writer.close()
+        reader, writer = await asyncio.open_connection("127.0.0.1", 7398)
+        writer.write(b"PAUSE|secret-pin\n")
+        assert await reader.readline() == b"AUTH_FAIL\n"
+        assert state.is_active is True
+        writer.close()
+    finally:
+        server.cancel()
+    assert "secret-pin" not in caplog.text and "bad-guess" not in caplog.text

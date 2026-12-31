@@ -1,5 +1,4 @@
 import logging
-import secrets
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -8,20 +7,12 @@ from pydantic import BaseModel
 
 from engine.ai_provider import SUPPORTED_PROVIDERS, test_ai_connection
 from engine.ai_session import execute_chat_turn, session_manager
+from engine.api_routes import verify_pin
 from engine.state import state
 
 logger = logging.getLogger("CriptoBotEngine")
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
-
-
-def verify_ai_pin(request: Request, x_auth_pin: str = Header(None)):
-    if not state.auth_pin:
-        return
-    if not x_auth_pin or not secrets.compare_digest(str(x_auth_pin).strip(), str(state.auth_pin).strip()):
-        client_host = request.client.host if request.client else "unknown"
-        logger.warning(f"Unauthorized AI API access attempt blocked from {client_host}")
-        raise HTTPException(status_code=401, detail="Invalid PIN")
 
 
 class AiTestRequest(BaseModel):
@@ -79,7 +70,7 @@ async def get_ai_models(provider: str = Query("google")):
     })
 
 
-@router.post("/test", dependencies=[Depends(verify_ai_pin)])
+@router.post("/test", dependencies=[Depends(verify_pin)])
 async def api_test_ai(req: AiTestRequest):
     """
     Tests connectivity, credentials, and response latency for any provider.
@@ -115,7 +106,7 @@ async def api_test_ai(req: AiTestRequest):
     return JSONResponse(result)
 
 
-@router.post("/chat", dependencies=[Depends(verify_ai_pin)])
+@router.post("/chat", dependencies=[Depends(verify_pin)])
 async def api_ai_chat(req: AiChatRequest):
     """
     Conversational assistant endpoint maintaining multi-turn memory.
@@ -141,7 +132,7 @@ async def api_ai_chat(req: AiChatRequest):
     return JSONResponse(result)
 
 
-@router.get("/chat/history", dependencies=[Depends(verify_ai_pin)])
+@router.get("/chat/history", dependencies=[Depends(verify_pin)])
 async def api_get_chat_history(session_id: str = Query("default")):
     """
     Retrieves the conversation message history for a session.
@@ -153,7 +144,7 @@ async def api_get_chat_history(session_id: str = Query("default")):
     })
 
 
-@router.delete("/chat/history", dependencies=[Depends(verify_ai_pin)])
+@router.delete("/chat/history", dependencies=[Depends(verify_pin)])
 async def api_clear_chat_history(session_id: str = Query("default")):
     """
     Clears the conversational session memory.
@@ -165,7 +156,7 @@ async def api_clear_chat_history(session_id: str = Query("default")):
     })
 
 
-@router.get("/sessions", dependencies=[Depends(verify_ai_pin)])
+@router.get("/sessions", dependencies=[Depends(verify_pin)])
 async def api_list_sessions():
     """
     Lists active conversational sessions and message statistics.

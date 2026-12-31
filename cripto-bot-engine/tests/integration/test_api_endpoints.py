@@ -2,6 +2,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from engine.db import init_db
+from engine.state import open_secret
 from main import app, state
 
 pytestmark = pytest.mark.integration
@@ -287,7 +288,7 @@ async def test_api_config_ai_and_groq_persistence():
     from main import app
 
     client = TestClient(app)
-    pin = state.auth_pin or "0716"
+    pin = state.auth_pin or "1234"
 
     payload = {
         "max_trade_usdt": 45.0,
@@ -318,7 +319,7 @@ async def test_api_config_ai_and_groq_persistence():
     assert saved is not None
     assert saved.get("gemini_search_model") == "gemini-3.5-flash-lite"
     assert saved.get("enable_search_grounding") is True
-    assert saved.get("groq_api_key") == "gsk_test12345"
+    assert open_secret(saved.get("groq_api_key"), state.auth_pin) == "gsk_test12345"
     assert saved.get("groq_model") == "llama-3.3-70b-versatile"
 
 

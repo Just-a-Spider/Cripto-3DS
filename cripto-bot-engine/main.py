@@ -12,11 +12,11 @@ from engine.ai_quota import ai_quota
 from engine.ai_routes import router as ai_router
 from engine.api_routes import router as api_router
 from engine.binance_client import start_binance_websocket
-from engine.db import init_db, load_config_item
+from engine.db import init_db, load_config_item, save_config_item
 from engine.logger import logger
 from engine.risk_manager import risk_manager
 from engine.security import install_log_redaction
-from engine.state import get_cipher, state
+from engine.state import get_cipher, is_sealed, open_secret, seal_secret, state
 from engine.telemetry import start_3ds_tcp_server
 from engine.watchdogs import (
     ai_opportunity_scout_watchdog,
@@ -24,6 +24,23 @@ from engine.watchdogs import (
     cost_basis_watchdog,
     trade_timeout_watchdog,
 )
+
+
+async def load_secret(saved_cfg: dict, field: str, env_name: str) -> str:
+    """Reads a stored secret, encrypting it in place if an older version saved it in plain text."""
+    stored = saved_cfg.get(field)
+    if stored is None:
+        return os.getenv(env_name, "")
+    try:
+        value = open_secret(stored, state.auth_pin)
+    except Exception:
+        logger.error(f"Failed to decrypt {field} (Invalid PIN?). Using {env_name} from the environment.")
+        return os.getenv(env_name, "")
+    if stored and not is_sealed(stored):
+        saved_cfg[field] = seal_secret(value, state.auth_pin)
+        await save_config_item("risk_config", saved_cfg)
+        logger.info(f"Encrypted {field} in the database.")
+    return value
 
 
 @asynccontextmanager
@@ -105,7 +122,7 @@ async def lifespan(app: FastAPI):
     state.signal_cooldown_hours = float(saved_cfg.get("signal_cooldown_hours", 24.0))
 
     state.discord_webhook_url = saved_cfg.get("discord_webhook_url", os.getenv("DISCORD_WEBHOOK_URL", ""))
-    state.discord_bot_token = saved_cfg.get("discord_bot_token", os.getenv("DISCORD_BOT_TOKEN", ""))
+    state.discord_bot_token = await load_secret(saved_cfg, "discord_bot_token", "DISCORD_BOT_TOKEN")
     state.discord_channel_id = saved_cfg.get("discord_channel_id", os.getenv("DISCORD_CHANNEL_ID", ""))
 
     raw_discord_ids = saved_cfg.get("allowed_discord_user_ids")
@@ -134,7 +151,7 @@ async def lifespan(app: FastAPI):
         "ai_fallback_model", os.getenv("AI_FALLBACK_MODEL", "llama-3.3-70b-versatile")
     )
 
-    state.gemini_api_key = saved_cfg.get("gemini_api_key", os.getenv("GEMINI_API_KEY", ""))
+    state.gemini_api_key = await load_secret(saved_cfg, "gemini_api_key", "GEMINI_API_KEY")
     state.gemini_model = saved_cfg.get("gemini_model", os.getenv("GEMINI_MODEL", "gemini-3.1-flash"))
     state.gemini_search_model = saved_cfg.get(
         "gemini_search_model", os.getenv("GEMINI_SEARCH_MODEL", "gemini-3.1-flash-lite")
@@ -143,7 +160,7 @@ async def lifespan(app: FastAPI):
     raw_grounding = saved_cfg.get("enable_search_grounding", os.getenv("ENABLE_SEARCH_GROUNDING", "false"))
     state.enable_search_grounding = str(raw_grounding).lower() in ("true", "1", "yes")
 
-    state.groq_api_key = saved_cfg.get("groq_api_key", os.getenv("GROQ_API_KEY", ""))
+    state.groq_api_key = await load_secret(saved_cfg, "groq_api_key", "GROQ_API_KEY")
     state.groq_model = saved_cfg.get("groq_model", os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"))
 
     # Decrypt AI Provider keys if encrypted
@@ -246,8 +263,8 @@ async def lifespan(app: FastAPI):
 
         asyncio.create_task(init_agentic_review())
 
-    server_3ds_port = int(os.getenv("SERVER_3DS_PORT", "7343"))
-    asyncio.create_task(start_3ds_tcp_server(port=server_3ds_port))
+    if os.getenv("ENABLE_3DS_SERVER", "false").lower() in ("true", "1", "yes"):
+        asyncio.create_task(start_3ds_tcp_server(port=int(os.getenv("SERVER_3DS_PORT", "7343"))))
     asyncio.create_task(trade_timeout_watchdog())
     asyncio.create_task(cost_basis_watchdog())
     asyncio.create_task(ai_opportunity_scout_watchdog())

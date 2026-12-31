@@ -24,7 +24,7 @@ uv run python setup_env.py
 uv run main.py
 ```
 - **Web UI Companion**: [http://localhost:7344/web](http://localhost:7344/web)
-- **3DS Socket Telemetry**: Listening on `0.0.0.0:7343`
+- **3DS Socket Telemetry** (off unless `ENABLE_3DS_SERVER=true`): Listening on `0.0.0.0:7343`
 
 ### 3. Run Automated Tests & Linting
 ```bash
@@ -46,6 +46,7 @@ The engine reads credentials from `.env` in `cripto-bot-engine/`. See `.env.exam
 - `BINANCE_API_KEY`: Binance account API key.
 - `BINANCE_SECRET_KEY`: Binance account secret key.
 - `AUTH_PIN`: 4-digit PIN for client-side encryption and sensitive API authorization.
+- `ENABLE_3DS_SERVER`: Starts the deprecated 3DS TCP server (default: `false`).
 - `SERVER_3DS_PORT`: Port for raw 3DS TCP telemetry (default: `7343`).
 - `WEB_PORT`: Port for FastAPI REST API and WebSocket broadcaster (default: `7344`).
 - `AI_PROVIDER`: Multi-provider LLM support (`google`, `groq`, `openai`, `anthropic`, `ollama`, `deepseek`).

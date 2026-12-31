@@ -11,6 +11,7 @@ DB_PATH = os.path.join(BASE_DIR, "bot_data.db")
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
+        os.chmod(DB_PATH, 0o600)  # Holds the PIN and keys; SQLite gives its -wal and -shm files the same mode
         # Enable Write-Ahead Logging (WAL) and optimized sync for 24/7 flash stability & zero lock contention
         await db.execute("PRAGMA journal_mode = WAL;")
         await db.execute("PRAGMA synchronous = NORMAL;")
