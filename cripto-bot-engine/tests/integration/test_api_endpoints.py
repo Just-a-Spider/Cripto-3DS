@@ -225,10 +225,10 @@ def test_web_companion_decoupled_static_assets():
     res_html = client.get("/web")
     assert res_html.status_code == 200
     html_text = res_html.text
-    assert '<link rel="stylesheet" href="/static/css/style.css">' in html_text
-    assert '<script src="/static/js/app.js"></script>' in html_text
-    assert '<script src="/static/js/trading.js"></script>' in html_text
-    assert '<script src="/static/js/settings.js"></script>' in html_text
+    assert '<link rel="stylesheet" href="/static/css/style.css?v=2">' in html_text
+    assert '<script src="/static/js/app.js?v=2"></script>' in html_text
+    assert '<script src="/static/js/trading.js?v=2"></script>' in html_text
+    assert '<script src="/static/js/settings.js?v=2"></script>' in html_text
     assert "<style>" not in html_text
     assert 'id="enable-search-grounding"' in html_text
     assert 'id="groq-api-key"' in html_text
