@@ -1,8 +1,10 @@
 import asyncio
 import os
 import time
+from typing import Any
 
 from engine.db import get_average_buy_price, log_trade
+from engine.exchange_time import signed_call
 from engine.logger import logger
 from engine.risk_manager import risk_manager
 from engine.state import state
@@ -14,15 +16,13 @@ async def refresh_asset_performance():
         from engine.history_analyzer import analyze_and_reconcile_history
         analysis = await analyze_and_reconcile_history(is_testnet=state.testnet, update_db=True)
         state.asset_performance = analysis
-        for p, pdata in analysis.get("assets", {}).items():
-            if pdata.get("current_position_qty", 0.0) > 0 and pdata.get("current_cost_basis", 0.0) > 0:
-                state.cost_bases[p] = pdata["current_cost_basis"]
+        state.seed_cost_bases_from_ledger(analysis)
     except Exception as e:
         logger.warning(f"Could not refresh asset performance: {e}")
 
 async def fetch_binance_cost_basis(client, pair: str, current_qty: float) -> float:
     try:
-        trades = await client.get_my_trades(symbol=pair)
+        trades = await signed_call(client, "get_my_trades", symbol=pair)
         if not trades:
             return 0.0
 
@@ -53,7 +53,7 @@ async def fetch_binance_cost_basis(client, pair: str, current_qty: float) -> flo
 async def sync_binance_balances():
     if state.binance_client:
         try:
-            account = await state.binance_client.get_account()
+            account = await signed_call(state.binance_client, "get_account")
             new_portfolio = {}
             for asset in account.get("balances", []):
                 free_val = float(asset.get("free", 0.0))
@@ -69,21 +69,51 @@ async def sync_binance_balances():
             logger.warning(f"Could not sync Binance account balances: {e}")
 
 async def refresh_cost_bases():
-    for asset, qty in state.portfolio_balances.items():
-        if qty > 0 and asset != "USDT":
-            pair = asset + "USDT"
+    held = {f"{a}USDT": q for a, q in list(state.portfolio_balances.items()) if q > 0 and a != "USDT"}
+    if state.portfolio_balances:
+        # A closed position must not lend its old basis to a later re-buy
+        for pair in [p for p in state.cost_bases if p not in held]:
+            state.cost_bases.pop(pair, None)
 
-            binance_avg = 0.0
-            if state.binance_client and state.is_active:
-                binance_avg = await fetch_binance_cost_basis(state.binance_client, pair, qty)
+    for pair, qty in held.items():
+        binance_avg = 0.0
+        if state.binance_client and (not state.exchange_filters or pair in state.exchange_filters):
+            binance_avg = await fetch_binance_cost_basis(state.binance_client, pair, qty)
 
-            if binance_avg > 0:
-                state.cost_bases[pair] = binance_avg
+        if binance_avg > 0:
+            state.cost_bases[pair] = binance_avg
+        elif not state.cost_bases.get(pair):
+            # Last resort only: averaging old buys ignores sells, so never replace a known basis
+            state.cost_bases[pair] = await get_average_buy_price(pair, state.testnet)
+
+
+def execution_block_reason() -> str | None:
+    """Why an order cannot reach the exchange now. None means it is live, or a keyless testnet simulation."""
+    if state.binance_client:
+        return None if state.is_active else "Bot is paused. Resume it before trading."
+    if state.api_key:
+        return "Binance is reconnecting. Try again in a few seconds."
+    if not state.testnet:
+        return "Binance API keys are not configured."
+    return None
+
+
+async def settle_signal(trade: dict[str, Any], executed: bool):
+    """Tells the originating strategy whether its SELL filled, so failed exits are retried."""
+    source = trade.get("source")
+    if trade.get("action") != "SELL" or not source:
+        return
+    for strategy in (state.tpsl_strategy, state.rsi_strategy):
+        if strategy.name == source:
+            if executed:
+                strategy.confirm_signal(trade["pair"])
             else:
-                state.cost_bases[pair] = await get_average_buy_price(pair, state.testnet)
+                strategy.release_signal(trade["pair"])
+            from engine.shared import save_strategy_state
+
+            await save_strategy_state()
 
 import math
-from typing import Any, Dict, List, Optional, Tuple
 
 
 def get_symbol_filter(pair: str) -> dict[str, float]:
@@ -183,6 +213,12 @@ async def decide_trade(approved: bool, trade_id: int | None = None, pair: str | 
 
     if trade:
         tid = trade.get("id")
+        block_reason = execution_block_reason() if approved else None
+        if block_reason:
+            # Leave the trade pending: nothing was sent, so nothing may be recorded as executed
+            logger.warning(f"Trade {trade['action']} {trade['pair']} not executed: {block_reason}")
+            return {"status": "blocked", "reason": block_reason, "message": block_reason, "trade": trade}
+
         if approved and override_usdt is not None and override_usdt > 0:
             trade['amount_usdt'] = override_usdt
             if trade['price'] > 0:
@@ -202,6 +238,7 @@ async def decide_trade(approved: bool, trade_id: int | None = None, pair: str | 
             if not valid:
                 logger.warning(f"Trade blocked by RiskManager: {reason}")
                 await log_trade(trade['pair'], trade['action'], trade['amount_usdt'], trade['price'], f"BLOCKED: {reason}", is_testnet=state.testnet)
+                await settle_signal(trade, executed=False)
                 await broadcast_state()
                 return {"status": "blocked", "reason": reason, "trade": trade}
 
@@ -213,6 +250,7 @@ async def decide_trade(approved: bool, trade_id: int | None = None, pair: str | 
             if not ex_valid:
                 logger.warning(f"Trade blocked by Exchange Filter: {ex_reason}")
                 await log_trade(trade['pair'], trade['action'], trade['amount_usdt'], trade['price'], f"BLOCKED: {ex_reason}", is_testnet=state.testnet)
+                await settle_signal(trade, executed=False)
                 await broadcast_state()
                 return {"status": "blocked", "reason": ex_reason, "trade": trade}
 
@@ -220,10 +258,12 @@ async def decide_trade(approved: bool, trade_id: int | None = None, pair: str | 
             exec_price = trade['price']
             exec_usdt = adj_usdt
 
-            if state.binance_client and state.is_active:
+            if state.binance_client:
                 try:
                     if trade['action'] == 'BUY':
-                        order = await state.binance_client.create_order(
+                        order = await signed_call(
+                            state.binance_client,
+                            "create_order",
                             symbol=trade['pair'],
                             side='BUY',
                             type='MARKET',
@@ -231,7 +271,9 @@ async def decide_trade(approved: bool, trade_id: int | None = None, pair: str | 
                         )
                     else:
                         logger.info(f"Executing SELL order on Binance: {adj_qty} {trade['pair']}")
-                        order = await state.binance_client.create_order(
+                        order = await signed_call(
+                            state.binance_client,
+                            "create_order",
                             symbol=trade['pair'],
                             side='SELL',
                             type='MARKET',
@@ -246,6 +288,12 @@ async def decide_trade(approved: bool, trade_id: int | None = None, pair: str | 
                     err_msg = str(e)
                     logger.error(f"Binance order failed: {err_msg}")
                     await log_trade(trade['pair'], trade['action'], trade['amount_usdt'], trade['price'], f"FAILED: {err_msg[:60]}", is_testnet=state.testnet)
+                    outcome_unknown = getattr(e, "code", None) in (None, -1006, -1007)
+                    if outcome_unknown:
+                        # Timeout or dropped connection: the order may have filled, so check first
+                        await sync_binance_balances()
+                    if not (outcome_unknown and trade.get("is_partial_tp")):
+                        await settle_signal(trade, executed=False)
                     await broadcast_state()
                     return {"status": "error", "message": f"Binance order failed: {err_msg}", "trade": trade}
 
@@ -285,7 +333,9 @@ async def decide_trade(approved: bool, trade_id: int | None = None, pair: str | 
                     state.usdt_balance += exec_usdt
                     state.portfolio_balances[asset] = max(0.0, state.portfolio_balances.get(asset, 0.0) - adj_qty)
 
-            asyncio.create_task(refresh_cost_bases())
+            await settle_signal(trade, executed=True)
+            # Awaited: the next tick must not judge the new position against the old basis
+            await refresh_cost_bases()
             asyncio.create_task(refresh_asset_performance())
             await broadcast_state()
             return {
@@ -319,6 +369,10 @@ async def execute_manual_sell(asset: str, percent: float, pin: str) -> dict[str,
     if pin != state.auth_pin:
         return {"status": "error", "message": "Invalid PIN code."}
 
+    block_reason = execution_block_reason()
+    if block_reason:
+        return {"status": "error", "message": block_reason}
+
     total_qty = state.portfolio_balances.get(asset, 0.0)
     if total_qty <= 0:
         return {"status": "error", "message": f"No {asset} balance available in portfolio."}
@@ -349,10 +403,12 @@ async def execute_manual_sell(asset: str, percent: float, pin: str) -> dict[str,
     exec_price = curr_price
     exec_usdt = adj_usdt
 
-    if state.binance_client and state.is_active:
+    if state.binance_client:
         try:
             logger.info(f"Executing MANUAL SELL on Binance: {adj_qty} {pair}")
-            order = await state.binance_client.create_order(
+            order = await signed_call(
+                state.binance_client,
+                "create_order",
                 symbol=pair,
                 side='SELL',
                 type='MARKET',
@@ -395,7 +451,7 @@ async def execute_manual_sell(asset: str, percent: float, pin: str) -> dict[str,
         state.portfolio_balances[asset] = max(0.0, total_qty - adj_qty)
         state.usdt_balance += exec_usdt
 
-    asyncio.create_task(refresh_cost_bases())
+    await refresh_cost_bases()
     asyncio.create_task(refresh_asset_performance())
     await broadcast_state()
 
@@ -417,6 +473,10 @@ async def execute_manual_buy(asset: str, usdt_amount: float, pin: str) -> dict[s
     """
     if pin != state.auth_pin:
         return {"status": "error", "message": "Invalid Auth PIN."}
+
+    block_reason = execution_block_reason()
+    if block_reason:
+        return {"status": "error", "message": block_reason}
 
     asset = asset.upper().replace("USDT", "").strip()
     pair = f"{asset}USDT"
@@ -456,10 +516,12 @@ async def execute_manual_buy(asset: str, usdt_amount: float, pin: str) -> dict[s
     exec_price = curr_price
     exec_usdt = adj_usdt
 
-    if state.binance_client and state.is_active:
+    if state.binance_client:
         try:
             logger.info(f"Executing MANUAL BUY on Binance: ${adj_usdt:.2f} USDT of {pair}")
-            order = await state.binance_client.create_order(
+            order = await signed_call(
+                state.binance_client,
+                "create_order",
                 symbol=pair,
                 side='BUY',
                 type='MARKET',
@@ -492,7 +554,7 @@ async def execute_manual_buy(asset: str, usdt_amount: float, pin: str) -> dict[s
         state.portfolio_balances[asset] = state.portfolio_balances.get(asset, 0.0) + bought_qty
         state.usdt_balance = max(0.0, state.usdt_balance - exec_usdt)
 
-    asyncio.create_task(refresh_cost_bases())
+    await refresh_cost_bases()
     asyncio.create_task(refresh_asset_performance())
     await broadcast_state()
 

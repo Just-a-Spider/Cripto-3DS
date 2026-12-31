@@ -195,6 +195,7 @@ def fallback_scan_market_opportunities(
 
     regime = market_regime or ("BULLISH_GREED" if fng_val >= 55 else ("BEARISH_FEAR" if fng_val <= 40 else "NEUTRAL"))
     return {
+        "is_fallback": True,
         "market_regime": regime,
         "fng_str": fng_str,
         "top_opportunities": opps[:5],
@@ -423,6 +424,10 @@ Return JSON with exact keys:
         }
 
 
+NEWS_SUMMARY_TTL = 1800.0
+_news_summary_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
 async def summarize_news_insights(api_key: str, model: str = DEFAULT_GEMINI_MODEL, target_assets: list[str] | None = None) -> dict[str, Any]:
     from dataclasses import asdict
 
@@ -433,6 +438,12 @@ async def summarize_news_insights(api_key: str, model: str = DEFAULT_GEMINI_MODE
         target_assets = [p.replace("USDT", "") for p in getattr(state, "favorite_pairs", ["BTC", "ETH", "SOL", "BNB"])]
     if not target_assets:
         target_assets = ["BTC", "ETH", "SOL", "BNB"]
+
+    # Every page load asks for this, so one AI summary serves half an hour of visits
+    cache_key = ",".join(sorted(target_assets))
+    stored_at, summary = _news_summary_cache.get(cache_key, (0.0, {}))
+    if summary and time.time() - stored_at < NEWS_SUMMARY_TTL:
+        return summary
 
     cached = await news_service.get_latest_news(target_assets, force_refresh=True)
 
@@ -464,11 +475,13 @@ Synthesize these findings into valid JSON:
         data = json.loads(cleaned)
         bullets = data.get("bullets", [])
         catalyst = data.get("overall_catalyst", "NEUTRAL")
-        return {
+        summary = {
             "bullets": [str(b) for b in bullets][:3],
             "overall_catalyst": str(catalyst).upper(),
             "headlines": [asdict(i) for i in cached]
         }
+        _news_summary_cache[cache_key] = (time.time(), summary)
+        return summary
     except Exception:
         return fallback_news_synthesis(cached)
 
@@ -646,6 +659,30 @@ Return JSON with exact keys:
     }
 
 
+OPPORTUNITIES_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "market_regime": {"type": "string", "enum": ["BULLISH_GREED", "NEUTRAL", "BEARISH_FEAR"]},
+        "top_opportunities": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "pair": {"type": "string"},
+                    "setup_type": {"type": "string", "enum": ["DIP_BUY", "TAKE_PROFIT", "MOMENTUM_BREAKOUT"]},
+                    "confidence": {"type": "number"},
+                    "key_levels": {"type": "string"},
+                    "analysis": {"type": "string"},
+                },
+                "required": ["pair", "setup_type", "confidence", "key_levels", "analysis"],
+            },
+        },
+        "tactical_summary": {"type": "string"},
+    },
+    "required": ["market_regime", "top_opportunities", "tactical_summary"],
+}
+
+
 async def scan_market_opportunities(
     market_context: dict[str, Any],
     api_key: str,
@@ -722,7 +759,7 @@ Return JSON strictly with format:
 }}
 """
     system_inst = "You are a Chief Quantitative Crypto Technical Analyst. Return strictly valid JSON ranking top actionable setups."
-    raw = await call_ai(prompt, api_key=api_key, model=model, system_instruction=system_inst, json_mode=True)
+    raw = await call_ai(prompt, api_key=api_key, model=model, system_instruction=system_inst, json_mode=True, json_schema=OPPORTUNITIES_SCHEMA)
 
     if not raw:
         return fallback_scan_market_opportunities(market_context, market_regime, fng_str, fng_val)

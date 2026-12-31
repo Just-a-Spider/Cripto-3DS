@@ -425,7 +425,8 @@ async def call_ai(
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
-    use_google_search: bool = False
+    use_google_search: bool = False,
+    json_schema: dict[str, Any] | None = None
 ) -> str | None:
     """
     Unified LangChain AI invoker supporting all configured providers.
@@ -465,10 +466,11 @@ async def call_ai(
         if not fb_model or "gemini" in fb_model.lower():
             fb_model = getattr(state, "groq_model", "qwen/qwen3.8-27b")
 
-    res = await execute_ai_completion(
+    return await execute_ai_completion(
         prompt=prompt,
         system_instruction=system_instruction,
         json_mode=json_mode,
+        json_schema=json_schema,
         provider=target_prov,
         model=target_model,
         api_key=target_key,
@@ -477,18 +479,3 @@ async def call_ai(
         fallback_model=fb_model,
         fallback_api_key=fb_key
     )
-    if res:
-        return res
-
-    # Fallback to legacy REST call_gemini if google
-    if target_prov == "google" and target_key:
-        return await _ORIGINAL_CALL_GEMINI(
-            prompt,
-            target_key,
-            model=target_model,
-            system_instruction=system_instruction,
-            json_mode=json_mode,
-            use_google_search=use_google_search
-        )
-
-    return None

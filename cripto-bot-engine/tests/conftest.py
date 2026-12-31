@@ -1,10 +1,20 @@
 import os
 
+# Must run before any engine import: keeps real .env files and exported keys out of the tests
+os.environ["CRIPTO_SKIP_DOTENV"] = "1"
+for _name in list(os.environ):
+    if _name.startswith(("BINANCE_", "DISCORD_", "ALLOWED_DISCORD", "GEMINI_", "GOOGLE_", "GROQ_", "AI_", "OPENAI_", "ANTHROPIC_")):
+        del os.environ[_name]
+
 import aiosqlite
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from engine.ai_analyst import _news_summary_cache
+from engine.ai_quota import ai_quota
 from engine.db import init_db
+from engine.security import pin_limiter
+from engine.strategies import TPSLStrategy
 from main import app, state
 
 
@@ -42,6 +52,14 @@ async def reset_state(tmp_path, monkeypatch):
     state.gemini_search_model = "gemini-3.1-flash-lite"
     state.enable_search_grounding = False
     state.binance_client = None
+    state.api_key = ""
+    state.secret_key = ""
+    state.testnet = True
+    state.exchange_filters.clear()
+    state.tpsl_strategy = TPSLStrategy()
+    pin_limiter.reset()
+    ai_quota.reset()
+    _news_summary_cache.clear()
     state.dca_strategy.enabled = False
     state.dca_strategy.interval_sec = 3600
 

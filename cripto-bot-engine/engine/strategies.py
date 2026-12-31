@@ -7,8 +7,29 @@ class BaseStrategy:
         self.name = name
         self.enabled = False
         self.cooldowns: dict[str, float] = {}
+        self.retry_at: dict[str, float] = {}
+        self.failed_attempts: dict[str, int] = {}
+
+    def is_retry_blocked(self, pair: str) -> bool:
+        return time.time() < self.retry_at.get(pair, 0.0)
+
+    def release_signal(self, pair: str):
+        """
+        Undoes the cooldown of a signal whose order never filled, so the exit is retried.
+        Backs off 1m, 2m, 4m... up to 1h to avoid hammering the exchange.
+        """
+        self.cooldowns.pop(pair, None)
+        attempts = self.failed_attempts.get(pair, 0) + 1
+        self.failed_attempts[pair] = attempts
+        self.retry_at[pair] = time.time() + min(3600.0, 60.0 * 2 ** min(attempts - 1, 6))
+
+    def confirm_signal(self, pair: str):
+        self.failed_attempts.pop(pair, None)
+        self.retry_at.pop(pair, None)
 
     def is_cooling_down(self, pair: str, cooldown_hours: float) -> bool:
+        if self.is_retry_blocked(pair):
+            return True
         last_time = self.cooldowns.get(pair, 0.0)
         return (time.time() - last_time) < (cooldown_hours * 3600)
 
@@ -266,9 +287,59 @@ class TPSLStrategy(BaseStrategy):
         self.peak_prices: dict[str, float] = {}
         self.custom_trail_deltas: dict[str, float] = {}
         self.tp_staged_positions: dict[str, float] = {}
+        # Protective exits (stop loss, trailing, breakeven) have their own cooldown so that a
+        # partial take-profit can never silence the stop that guards the rest of the position.
+        self.stop_cooldowns: dict[str, float] = {}
+        self._undo: dict[str, tuple[float | None, float | None, float | None]] = {}
         self.enabled = True
 
-    def evaluate_tpsl(self, prices: dict[str, float], portfolio: dict[str, float], cost_bases: dict[str, float], cooldown_hours: float = 0.0) -> dict[str, Any] | None:
+    def is_stop_cooling_down(self, pair: str, cooldown_hours: float) -> bool:
+        if self.is_retry_blocked(pair):
+            return True
+        return (time.time() - self.stop_cooldowns.get(pair, 0.0)) < (cooldown_hours * 3600)
+
+    def record_stop(self, pair: str):
+        self.stop_cooldowns[pair] = time.time()
+
+    def release_signal(self, pair: str):
+        super().release_signal(pair)
+        self.stop_cooldowns.pop(pair, None)
+        # Restore the position tracking that was cleared when the signal fired
+        tracked = (self.tp_staged_positions, self.peak_prices, self.custom_trail_deltas)
+        for store, previous in zip(tracked, self._undo.pop(pair, ())):
+            if previous is None:
+                store.pop(pair, None)
+            else:
+                store[pair] = previous
+
+    def confirm_signal(self, pair: str):
+        super().confirm_signal(pair)
+        self.stop_cooldowns.pop(pair, None)
+        self._undo.pop(pair, None)
+
+    def evaluate_tpsl(
+        self,
+        prices: dict[str, float],
+        portfolio: dict[str, float],
+        cost_bases: dict[str, float],
+        cooldown_hours: float = 0.0,
+        skip_pairs: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        tracked = (dict(self.tp_staged_positions), dict(self.peak_prices), dict(self.custom_trail_deltas))
+        sig = self._evaluate_positions(prices, portfolio, cost_bases, cooldown_hours, skip_pairs or set())
+        if sig:
+            pair = sig["pair"]
+            self._undo[pair] = tuple(store.get(pair) for store in tracked)  # type: ignore[assignment]
+        return sig
+
+    def _evaluate_positions(
+        self,
+        prices: dict[str, float],
+        portfolio: dict[str, float],
+        cost_bases: dict[str, float],
+        cooldown_hours: float,
+        skip_pairs: set[str],
+    ) -> dict[str, Any] | None:
         if not self.enabled:
             return None
 
@@ -277,6 +348,8 @@ class TPSLStrategy(BaseStrategy):
                 continue
 
             pair = asset + "USDT"
+            if pair in skip_pairs:
+                continue
             curr_price = prices.get(pair, 0.0)
             avg_price = cost_bases.get(pair, 0.0)
 
@@ -305,8 +378,8 @@ class TPSLStrategy(BaseStrategy):
 
                 # 2. Breakeven Stop Check for Staged Positions (Protect secured gains)
                 if pair in self.tp_staged_positions and profit_pct <= 0.15:
-                    if not self.is_cooling_down(pair, cooldown_hours):
-                        self.record_signal(pair)
+                    if not self.is_stop_cooling_down(pair, cooldown_hours):
+                        self.record_stop(pair)
                         self.tp_staged_positions.pop(pair, None)
                         self.peak_prices.pop(pair, None)
                         self.custom_trail_deltas.pop(pair, None)
@@ -329,8 +402,8 @@ class TPSLStrategy(BaseStrategy):
                         effective_delta = self.custom_trail_deltas.get(pair, self.trailing_delta_percent)
                         pullback_pct = ((new_peak - curr_price) / new_peak) * 100.0
                         if pullback_pct >= effective_delta:
-                            if not self.is_cooling_down(pair, cooldown_hours):
-                                self.record_signal(pair)
+                            if not self.is_stop_cooling_down(pair, cooldown_hours):
+                                self.record_stop(pair)
                                 self.peak_prices.pop(pair, None)
                                 self.custom_trail_deltas.pop(pair, None)
                                 self.tp_staged_positions.pop(pair, None)
@@ -344,8 +417,8 @@ class TPSLStrategy(BaseStrategy):
                                 }
                     # Hard Stop Loss check (only active if sl_enabled and sl_percent > 0)
                     if self.sl_enabled and self.sl_percent > 0 and profit_pct <= -self.sl_percent:
-                        if not self.is_cooling_down(pair, cooldown_hours):
-                            self.record_signal(pair)
+                        if not self.is_stop_cooling_down(pair, cooldown_hours):
+                            self.record_stop(pair)
                             self.peak_prices.pop(pair, None)
                             self.custom_trail_deltas.pop(pair, None)
                             self.tp_staged_positions.pop(pair, None)
@@ -371,8 +444,8 @@ class TPSLStrategy(BaseStrategy):
                                 "reason": f"Take Profit (+{profit_pct:.2f}%)"
                             }
                     elif self.sl_enabled and self.sl_percent > 0 and profit_pct <= -self.sl_percent:
-                        if not self.is_cooling_down(pair, cooldown_hours):
-                            self.record_signal(pair)
+                        if not self.is_stop_cooling_down(pair, cooldown_hours):
+                            self.record_stop(pair)
                             self.tp_staged_positions.pop(pair, None)
                             return {
                                 "strategy": self.name,

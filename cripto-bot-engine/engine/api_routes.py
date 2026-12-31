@@ -1,7 +1,8 @@
 import asyncio
 import json
 import os
-import secrets
+import re
+import sys
 import time
 from typing import Any, Dict, Optional, Union
 
@@ -13,6 +14,7 @@ from engine.binance_client import restart_binance_websocket
 from engine.db import get_trade_history, load_config_item, save_config_item
 from engine.logger import logger, recent_logs
 from engine.risk_manager import risk_manager
+from engine.security import pin_limiter, pin_matches
 from engine.shared import save_strategy_state
 from engine.state import ConfigModel, get_cipher, state
 from engine.trades import decide_trade
@@ -29,13 +31,27 @@ def dump_pydantic_model(model: Any) -> dict[str, Any]:
     return vars(model)
 
 
-def verify_pin(request: Request, x_auth_pin: str = Header(None)):
+def check_pin(client_host: str, pin: str | None):
     if not state.auth_pin:
         return
-    if not x_auth_pin or not secrets.compare_digest(str(x_auth_pin).strip(), str(state.auth_pin).strip()):
-        client_host = request.client.host if request.client else "unknown"
+    if pin_limiter.is_locked(client_host):
+        raise HTTPException(status_code=429, detail="Too many wrong PINs. Try again in 5 minutes.")
+    if not pin_matches(pin, state.auth_pin):
+        pin_limiter.record_failure(client_host)
         logger.warning(f"Unauthorized API access attempt blocked from {client_host}")
         raise HTTPException(status_code=401, detail="Invalid PIN")
+    pin_limiter.record_success(client_host)
+
+
+def verify_pin(request: Request, x_auth_pin: str = Header(None)):
+    check_pin(request.client.host if request.client else "unknown", x_auth_pin)
+
+
+def reencrypt(token: str, old_pin: str, new_pin: str) -> str:
+    """Moves a stored secret to a new PIN. Raises if the old PIN cannot open it."""
+    if not token:
+        return token
+    return get_cipher(new_pin).encrypt(get_cipher(old_pin).decrypt(token.encode())).decode()
 
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,17 +74,27 @@ async def get_web():
 
 
 @router.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket, pin: str = None):
-    if state.auth_pin:
-        if not pin or not secrets.compare_digest(str(pin).strip(), str(state.auth_pin).strip()):
-            await websocket.close(code=1008)
-            return
-    await ws_manager.connect(websocket)
+async def websocket_endpoint(websocket: WebSocket):
+    # The PIN arrives in the first message, never in the URL: URLs end up in access logs
+    await websocket.accept()
+    client_host = websocket.client.host if websocket.client else "unknown"
+    try:
+        first = json.loads(await asyncio.wait_for(websocket.receive_text(), timeout=10.0))
+        check_pin(client_host, first.get("pin") if isinstance(first, dict) else None)
+    except WebSocketDisconnect:
+        return
+    except (HTTPException, ValueError, asyncio.TimeoutError):
+        await websocket.close(code=1008)
+        return
+
+    ws_manager.register(websocket)
     try:
         await websocket.send_text(json.dumps(state.to_dict()))
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
+        pass
+    finally:
         ws_manager.disconnect(websocket)
 
 
@@ -85,11 +111,24 @@ async def get_history():
 
 @router.post("/api/config", dependencies=[Depends(verify_pin)])
 async def update_config(cfg: ConfigModel):
+    old_pin, new_pin = state.auth_pin, cfg.auth_pin.strip()
+    if not new_pin:
+        raise HTTPException(status_code=400, detail="Auth PIN cannot be empty.")
+    rekeyed: dict[str, str] = {}
+    if new_pin != old_pin:
+        # Stored keys are encrypted with the PIN; without this the next restart could not read them
+        stored = await load_config_item("risk_config") or {}
+        try:
+            for field in ("api_key", "secret_key", "ai_api_key", "ai_fallback_api_key"):
+                rekeyed[field] = reencrypt(stored.get(field, ""), old_pin, new_pin)
+        except Exception:
+            raise HTTPException(status_code=409, detail="Stored keys do not open with the current PIN. PIN not changed.")
+
     risk_manager.max_trade_usdt = cfg.max_trade_usdt
     risk_manager.max_daily_spend_usdt = cfg.max_daily_spend_usdt
     risk_manager.min_usdt_reserve = cfg.min_usdt_reserve
     risk_manager.require_human_approval = cfg.require_human_approval
-    state.auth_pin = cfg.auth_pin
+    state.auth_pin = new_pin
     state.testnet = cfg.testnet
 
     if cfg.favorite_pairs:
@@ -114,7 +153,9 @@ async def update_config(cfg: ConfigModel):
     state.signal_cooldown_hours = cfg.signal_cooldown_hours
     state.discord_webhook_url = cfg.discord_webhook_url
     saved_cfg = await load_config_item("risk_config") or {}
+    saved_cfg.update({k: v for k, v in rekeyed.items() if k in saved_cfg})
     cfg_dict = dump_pydantic_model(cfg)
+    cfg_dict["auth_pin"] = new_pin
 
     raw_input_ids = getattr(cfg, "allowed_discord_user_ids", None)
     if raw_input_ids == "CLEAR" or raw_input_ids == []:
@@ -292,9 +333,7 @@ async def api_reconcile_trades():
 
     analysis = await analyze_and_reconcile_history(is_testnet=state.testnet, update_db=True)
     state.asset_performance = analysis
-    for p, pdata in analysis.get("assets", {}).items():
-        if pdata.get("current_position_qty", 0.0) > 0 and pdata.get("current_cost_basis", 0.0) > 0:
-            state.cost_bases[p] = pdata["current_cost_basis"]
+    state.seed_cost_bases_from_ledger(analysis)
     await broadcast_state()
     return JSONResponse({"status": "ok", "analysis": analysis})
 
@@ -402,14 +441,23 @@ async def get_gemini_models():
     return JSONResponse({"models": state.available_gemini_models})
 
 
+_symbols_cache: dict[str, Any] = {"symbols": [], "timestamp": 0.0}
+
+
 @router.get("/api/symbols", dependencies=[Depends(verify_pin)])
 async def get_symbols():
+    # exchangeInfo is several MB: reuse the filters loaded at connect, else cache for a day
+    if state.exchange_filters:
+        return JSONResponse({"symbols": sorted(s for s in state.exchange_filters if s and s.endswith("USDT"))})
+    if _symbols_cache["symbols"] and time.time() - _symbols_cache["timestamp"] < 86400:
+        return JSONResponse({"symbols": _symbols_cache["symbols"]})
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get("https://api.binance.com/api/v3/exchangeInfo") as resp:
                 info = await resp.json()
-                symbols = [s["symbol"] for s in info.get("symbols", []) if s["symbol"].endswith("USDT")]
-                return JSONResponse({"symbols": sorted(symbols)})
+                symbols = sorted(s["symbol"] for s in info.get("symbols", []) if s["symbol"].endswith("USDT"))
+                _symbols_cache.update(symbols=symbols, timestamp=time.time())
+                return JSONResponse({"symbols": symbols})
     except Exception as e:
         logger.error(f"Error fetching symbols: {e}")
         return JSONResponse({"symbols": []})
@@ -488,13 +536,12 @@ async def simulate_trade(count: int = 1):
     return {"status": "ok", "pending_trades": staged, "pending_trade": state.pending_trade}
 
 
-@router.post("/api/trade/force")
-async def force_evaluate_endpoint(x_auth_pin: str = Header(None)):
-    if x_auth_pin != state.auth_pin:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+@router.post("/api/trade/force", dependencies=[Depends(verify_pin)])
+async def force_evaluate_endpoint():
     state.rsi_strategy.cooldowns.clear()
     state.dca_strategy.cooldowns.clear()
     state.tpsl_strategy.cooldowns.clear()
+    state.tpsl_strategy.stop_cooldowns.clear()
     await save_strategy_state()
     return {"status": "cooldowns_cleared"}
 
@@ -516,7 +563,8 @@ class ManualBuyRequest(BaseModel):
 
 @router.post("/api/trade/manual_sell")
 @router.post("/api/manual_sell")
-async def api_manual_sell(req: ManualSellRequest):
+async def api_manual_sell(req: ManualSellRequest, request: Request):
+    check_pin(request.client.host if request.client else "unknown", req.pin)
     from engine.trades import execute_manual_sell
 
     res = await execute_manual_sell(req.asset, req.percent, req.pin)
@@ -527,7 +575,8 @@ async def api_manual_sell(req: ManualSellRequest):
 
 @router.post("/api/trade/manual_buy")
 @router.post("/api/manual_buy")
-async def api_manual_buy(req: ManualBuyRequest):
+async def api_manual_buy(req: ManualBuyRequest, request: Request):
+    check_pin(request.client.host if request.client else "unknown", req.pin)
     from engine.trades import execute_manual_buy
 
     res = await execute_manual_buy(req.asset, req.usdt_amount, req.pin)
@@ -561,32 +610,39 @@ async def api_sync_2026_trades():
     return JSONResponse(res)
 
 
+_test_run_lock = asyncio.Lock()
+
+
 @router.post("/api/test/run", dependencies=[Depends(verify_pin)])
 async def api_run_test_suite():
-    import asyncio
-    import sys
-    import time
+    if _test_run_lock.locked():
+        return JSONResponse({"status": "error", "message": "A test run is already in progress."}, status_code=409)
 
-    start = time.time()
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "pytest",
-        "tests/test_engine.py",
-        "-k",
-        "not test_api_run_test_suite",
-        "-v",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await proc.communicate()
-    duration = round(time.time() - start, 2)
-    output = stdout.decode() + stderr.decode()
-    passed = output.count("PASSED")
+    async with _test_run_lock:
+        start = time.time()
+        # Tests run without this process's credentials
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "VIRTUAL_ENV") if k in os.environ}
+        env["CRIPTO_SKIP_DOTENV"] = "1"
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "pytest", "tests", "-q", "-p", "no:cacheprovider",
+            cwd=BASE_DIR,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=300.0)
+            output = stdout.decode(errors="replace")
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            output = "Test run exceeded 5 minutes and was stopped."
+
+    passed = re.search(r"(\d+) passed", output)
     return {
         "status": "success" if proc.returncode == 0 else "error",
         "exit_code": proc.returncode,
-        "passed": passed,
-        "duration": duration,
+        "passed": int(passed.group(1)) if passed else 0,
+        "duration": round(time.time() - start, 2),
         "log": output,
     }

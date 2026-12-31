@@ -1,12 +1,14 @@
 import asyncio
-import datetime
 import time
 
 from engine.ai_analyst import scan_market_opportunities
+from engine.ai_quota import ai_quota, scout_priority
 from engine.db import load_config_item, log_trade
+from engine.exchange_time import ClockStepDetector, sync_time_offset
 from engine.logger import logger
 from engine.risk_manager import risk_manager
 from engine.state import state
+from engine.strategies import calculate_wilder_rsi
 from engine.trades import refresh_cost_bases
 from engine.ws_manager import broadcast_state
 
@@ -54,36 +56,42 @@ async def cost_basis_watchdog():
 _last_scout_time = time.time()
 _scout_cooldowns = {}
 
+def scout_interval_factor(price_histories: dict[str, list[float]], pairs: list[str], samples: int = 10) -> float:
+    """
+    Scales the scan interval by how far RSI moved over the last samples: calm markets are
+    scanned more often, volatile ones less often. RSI is comparable across pairs, prices are not.
+    """
+    ranges = []
+    for pair in pairs:
+        hist = price_histories.get(pair, [])
+        if len(hist) >= 15 + samples:
+            recent = [calculate_wilder_rsi(hist[: len(hist) - i]) for i in range(samples)]
+            ranges.append(max(recent) - min(recent))
+    avg_range = sum(ranges) / len(ranges) if ranges else 20.0
+    if avg_range <= 15:
+        return 0.8
+    if avg_range <= 30:
+        return 1.0
+    return 1.3
+
+
 async def ai_opportunity_scout_watchdog():
     global _last_scout_time
     logger.info("Started AI Opportunity Scout Watchdog.")
     while True:
         try:
             if getattr(state, "ai_scout_enabled", True) and state.is_active and state.gemini_api_key:
-                # Volatility-adjusted interval: range-bound markets scan more frequently,
-                # high-volatility markets scan less frequently to reduce API load
-                _rsi_history = getattr(state.rsi_strategy, 'price_histories', {})
-                _recent_rsi_ranges = []
-                for _pair in state.favorite_pairs:
-                    _hist = _rsi_history.get(_pair, [])
-                    if len(_hist) > 10:
-                        _recent_rsi_ranges.append(max(_hist[-10:]) - min(_hist[-10:]))
-                _avg_rsi_range = sum(_recent_rsi_ranges) / len(_recent_rsi_ranges) if _recent_rsi_ranges else 20
-
-                if _avg_rsi_range <= 15:        # Range-bound
-                    _vol_factor = 0.8           # Narrow interval to 1.6h
-                elif _avg_rsi_range <= 30:     # Moderate
-                    _vol_factor = 1.0           # Standard interval 2h
-                else:                          # High volatility
-                    _vol_factor = 1.3           # Widen interval to 2.6h
-
+                _vol_factor = scout_interval_factor(state.rsi_strategy.price_histories, state.favorite_pairs)
                 interval_hours = max(0.25, float(getattr(state, "ai_scout_interval_hours", 2.0)) * _vol_factor)
+                # Never plan more scans than the model's free daily limit allows
+                interval_hours = max(interval_hours, ai_quota.min_scan_interval_hours(state.gemini_model))
+                ai_quota.scan_interval_hours = interval_hours
                 interval_sec = interval_hours * 3600.0
                 now = time.time()
 
                 if (now - _last_scout_time) >= interval_sec:
                     _last_scout_time = now
-                    logger.info(f"AI Opportunity Scout running scheduled market scan (interval: {interval_hours}h)...")
+                    logger.info(f"AI Opportunity Scout running scheduled market scan (interval: {interval_hours:.1f}h)...")
 
                     market_ctx = state.to_dict()
 
@@ -102,20 +110,15 @@ async def ai_opportunity_scout_watchdog():
                     else:
                         _market_regime = "NEUTRAL"
 
-                    result = await scan_market_opportunities(market_ctx, state.gemini_api_key, model=state.gemini_model, market_regime=_market_regime)
+                    with scout_priority():
+                        result = await scan_market_opportunities(market_ctx, state.gemini_api_key, model=state.gemini_model, market_regime=_market_regime)
                     opps = result.get("top_opportunities", [])
-                    _min_conf_base = float(getattr(state, "ai_scout_min_confidence", 0.85))
-
-                    # Time-of-day confidence factor
+                    if result.get("is_fallback") and not risk_manager.require_human_approval:
+                        # The rule-based screener has a fixed confidence, not an AI judgement
+                        logger.info("AI Scout: AI unavailable. Backup rules never auto-execute; no trades staged.")
+                        opps = []
                     now = time.time()
-                    hour = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).hour
-                    if 0 <= hour < 6:
-                        _time_factor = 0.95   # Asian session — quieter
-                    elif 6 <= hour < 18:
-                        _time_factor = 1.0    # Mixed sessions — standard
-                    else:
-                        _time_factor = 0.95   # US session
-                    min_conf = _min_conf_base * _time_factor
+                    min_conf = float(getattr(state, "ai_scout_min_confidence", 0.85))
 
                     evaluated_count = len(opps)
                     staged_trades = []
@@ -180,7 +183,8 @@ async def ai_opportunity_scout_watchdog():
                                 logger.info(f"AI Scout: Skipping SELL {pair} - Stop loss is disabled and position is at loss ({profit_pct:.2f}%).")
                                 continue
 
-                            amount_asset = qty * getattr(state, "partial_tp_ratio", 0.5) if getattr(state, "partial_tp_enabled", True) else qty
+                            tpsl = state.tpsl_strategy
+                            amount_asset = qty * tpsl.partial_tp_ratio if tpsl.partial_tp_enabled else qty
                             amount_usdt = amount_asset * curr_price
                             if amount_usdt < 5.0:
                                 amount_asset = qty
@@ -217,6 +221,9 @@ async def ai_opportunity_scout_watchdog():
                             for st in staged_trades:
                                 result = await decide_trade(approved=True, trade_id=st["id"])
                                 logger.info(f"AI Scout auto-execution result for {st['pair']}: {result.get('status')}")
+                                if result.get("status") != "approved":
+                                    state.remove_pending_trade(st["id"])
+                                    _scout_cooldowns.pop(st["pair"], None)
 
                             from engine.notifier import send_discord_notification
                             cfg = await load_config_item("risk_config") or {}
@@ -245,10 +252,19 @@ async def binance_connection_watchdog(initial_delay: float = 15.0):
     Detects dead/silent sockets, dead background tasks, and proactively rotates before 24h limit.
     """
     logger.info("Started Binance Connection Watchdog.")
+    clock = ClockStepDetector()
+    last_clock_sync = time.monotonic()
     if initial_delay > 0:
         await asyncio.sleep(initial_delay)
     while True:
         try:
+            clock_stepped = clock.stepped()
+            if state.binance_client and (clock_stepped or time.monotonic() - last_clock_sync > 1800.0):
+                last_clock_sync = time.monotonic()
+                if clock_stepped:
+                    logger.warning("System clock jumped; resyncing Binance time offset.")
+                await sync_time_offset(state.binance_client)
+
             if state.api_key and not state.is_reconnecting_ws:
                 now = time.time()
                 reconnect_reason = None

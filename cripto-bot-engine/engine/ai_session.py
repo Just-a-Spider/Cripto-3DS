@@ -162,7 +162,7 @@ Live Market Context:
         api_key=api_key,
         base_url=base_url,
         temperature=0.3,
-        max_tokens=800
+        max_tokens=2048
     )
 
     fallback_model_obj = None
@@ -172,7 +172,7 @@ Live Market Context:
             model_name=fallback_model,
             api_key=fallback_api_key,
             temperature=0.3,
-            max_tokens=800
+            max_tokens=2048
         )
 
     if not primary_model and not fallback_model_obj:
@@ -181,13 +181,6 @@ Live Market Context:
             "session_id": session_id,
             "turn_count": len(entry.history.messages) // 2
         }
-
-    executable = primary_model or fallback_model_obj
-    if primary_model and fallback_model_obj and primary_model != fallback_model_obj:
-        try:
-            executable = primary_model.with_fallbacks([fallback_model_obj])
-        except Exception:
-            executable = primary_model
 
     # Construct conversation messages with sanitized history
     messages: list[BaseMessage] = [SystemMessage(content=system_prompt)]
@@ -202,7 +195,9 @@ Live Market Context:
     messages.append(HumanMessage(content=query))
 
     try:
-        response = await executable.ainvoke(messages) # type: ignore
+        response = await ai_provider.invoke_in_order(
+            [(provider, model, primary_model), (fallback_provider, fallback_model, fallback_model_obj)], messages
+        )
         answer = ai_provider.extract_text_from_ai_message(response)
 
         # Update history

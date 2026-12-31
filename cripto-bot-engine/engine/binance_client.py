@@ -4,6 +4,7 @@ import time
 from binance import AsyncClient, BinanceSocketManager
 
 from engine.db import load_config_item
+from engine.exchange_time import is_timestamp_error, sync_time_offset
 from engine.logger import logger
 from engine.risk_manager import risk_manager
 from engine.shared import save_strategy_state
@@ -38,6 +39,8 @@ async def listen_user_data(bm):
             break
         except Exception as e:
             logger.warning(f"User socket error, reconnecting in {backoff}s: {e}")
+            if is_timestamp_error(e) and state.binance_client:
+                await sync_time_offset(state.binance_client)
             await asyncio.sleep(backoff)
             backoff = min(30, backoff * 2)
 
@@ -70,8 +73,11 @@ async def listen_market_data(bm):
                         if symbol in state.favorite_pairs:
                             state.prices[symbol] = close_price
 
-                            if state.is_active and symbol not in [t.get('pair') for t in state.pending_trades.values()]:
-                                tpsl_sig = state.tpsl_strategy.evaluate_tpsl(state.prices, state.portfolio_balances, state.cost_bases, state.signal_cooldown_hours)
+                            pending_pairs = {t.get('pair') for t in state.pending_trades.values()}
+                            if state.is_active and symbol not in pending_pairs:
+                                # Strategies scan every pair, not just this tick's, so exclude all pending ones
+                                open_pairs = [p for p in state.favorite_pairs if p not in pending_pairs]
+                                tpsl_sig = state.tpsl_strategy.evaluate_tpsl(state.prices, state.portfolio_balances, state.cost_bases, state.signal_cooldown_hours, skip_pairs=pending_pairs)
 
                                 sig = tpsl_sig
                                 max_buy = 0.0
@@ -82,10 +88,10 @@ async def listen_market_data(bm):
 
                                     dca_sig = None
                                     if can_buy:
-                                        dca_sig = state.dca_strategy.evaluate(state.prices, state.usdt_balance, state.favorite_pairs, state.signal_cooldown_hours)
+                                        dca_sig = state.dca_strategy.evaluate(state.prices, state.usdt_balance, open_pairs, state.signal_cooldown_hours)
 
                                     rsi_sig = state.rsi_strategy.evaluate(
-                                        state.prices, state.usdt_balance, state.favorite_pairs,
+                                        state.prices, state.usdt_balance, open_pairs,
                                         state.portfolio_balances, state.cost_bases, state.signal_cooldown_hours, can_buy=can_buy
                                     )
                                     sig = dca_sig or rsi_sig
@@ -105,6 +111,8 @@ async def listen_market_data(bm):
                                         "amount_asset": amount_asset,
                                         "price": sig["price"],
                                         "reason": sig.get("reason", sig.get("strategy")),
+                                        "source": sig.get("strategy"),
+                                        "is_partial_tp": sig.get("is_partial_tp", False),
                                         "created_at": time.time(),
                                         "timeout_sec": 600
                                     }
@@ -114,9 +122,12 @@ async def listen_market_data(bm):
 
                                     if not risk_manager.require_human_approval:
                                         logger.info(f"Auto-executing trade (approval not required): {sig['action']} {sig['pair']}")
-                                        from engine.trades import decide_trade
+                                        from engine.trades import decide_trade, settle_signal
                                         result = await decide_trade(approved=True, trade_id=trade_id)
                                         logger.info(f"Auto-execution result: {result.get('status')}")
+                                        if state.remove_pending_trade(trade_id):
+                                            # Exchange unreachable: drop the order and let the signal fire again
+                                            await settle_signal(trade_payload, executed=False)
 
                                         from engine.notifier import send_discord_notification
                                         cfg = await load_config_item("risk_config") or {}
@@ -187,6 +198,10 @@ async def start_binance_websocket():
                 logger.info(f"Cached exchange filters for {len(state.exchange_filters)} symbols.")
             except Exception as ef_err:
                 logger.warning(f"Could not preload exchange filters: {ef_err}")
+
+            # Replace ledger-seeded bases with exchange ones before any tick is evaluated
+            from engine.trades import refresh_cost_bases
+            await refresh_cost_bases()
 
             await broadcast_state()
         except Exception as e:

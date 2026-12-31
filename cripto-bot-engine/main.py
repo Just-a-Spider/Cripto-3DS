@@ -8,12 +8,14 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from engine.ai_quota import ai_quota
 from engine.ai_routes import router as ai_router
 from engine.api_routes import router as api_router
 from engine.binance_client import start_binance_websocket
 from engine.db import init_db, load_config_item
 from engine.logger import logger
 from engine.risk_manager import risk_manager
+from engine.security import install_log_redaction
 from engine.state import get_cipher, state
 from engine.telemetry import start_3ds_tcp_server
 from engine.watchdogs import (
@@ -27,6 +29,7 @@ from engine.watchdogs import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    await ai_quota.load()
 
     saved_cfg = await load_config_item("risk_config") or {}
 
@@ -49,9 +52,7 @@ async def lifespan(app: FastAPI):
 
     analysis = await analyze_and_reconcile_history(is_testnet=state.testnet, update_db=True)
     state.asset_performance = analysis
-    for p, pdata in analysis.get("assets", {}).items():
-        if pdata.get("current_position_qty", 0.0) > 0 and pdata.get("current_cost_basis", 0.0) > 0:
-            state.cost_bases[p] = pdata["current_cost_basis"]
+    state.seed_cost_bases_from_ledger(analysis)
     glob_init = analysis.get("global", {})
     logger.info(
         f"Reconciled trade history on boot: {glob_init.get('total_closed_trades', 0)} closed trades, "
@@ -203,6 +204,7 @@ async def lifespan(app: FastAPI):
         state.dca_strategy.last_trade_time = state_data.get("dca_last_trade", 0.0)
         state.rsi_strategy.cooldowns = state_data.get("rsi_cooldowns", {})
         state.tpsl_strategy.cooldowns = state_data.get("tpsl_cooldowns", {})
+        state.tpsl_strategy.stop_cooldowns = state_data.get("tpsl_stop_cooldowns", {})
         logger.info("Loaded strategy cooldown state from DB.")
 
     if not state.api_key:
@@ -256,6 +258,17 @@ async def lifespan(app: FastAPI):
     logger.info("Engine services shutting down cleanly.")
 
 
+class RevalidatedStaticFiles(StaticFiles):
+    """Makes browsers revalidate (cheap 304s) so a deploy never leaves stale JS running."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+install_log_redaction()
+
 app = FastAPI(title="Cripto-3DS Bot Engine", lifespan=lifespan)
 
 app.add_middleware(
@@ -268,7 +281,7 @@ app.add_middleware(
 
 static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 if os.path.isdir(static_dir):
-    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+    app.mount("/static", RevalidatedStaticFiles(directory=static_dir), name="static")
 
 app.include_router(api_router)
 app.include_router(ai_router)

@@ -12,7 +12,7 @@ async def analyze_and_reconcile_history(is_testnet: bool = True, update_db: bool
     """
     Chronologically analyzes all historical executed BUY and SELL trades from SQLite,
     reconciles exact realized profit/loss using FIFO inventory accounting,
-    backfills missing or zero realized PnL in SQLite rows, and computes
+    backfills only missing (zero) realized PnL in SQLite rows, and computes
     comprehensive asset-by-asset win/loss performance scorecards and loss streaks.
     """
     async with aiosqlite.connect(DB_PATH) as db:
@@ -126,14 +126,14 @@ async def analyze_and_reconcile_history(is_testnet: bool = True, update_db: bool
 
             sold_matched_qty = trade_qty - needed_qty
 
-            if sold_matched_qty > 1e-8 and cost_of_sold > 0:
-                calc_pnl = round((sold_matched_qty * price) - cost_of_sold, 4)
-                calc_pct = round((calc_pnl / cost_of_sold) * 100.0, 2)
-            elif stored_pnl != 0.0:
-                # If sells preceded recorded buys (e.g. manual sell of pre-existing external balance),
-                # fallback to existing recorded PnL if present
+            if stored_pnl != 0.0 or stored_pct != 0.0:
+                # PnL recorded at execution used the exchange's own cost basis; the ledger may be
+                # missing trades made outside the bot, so never overwrite it with a FIFO guess.
                 calc_pnl = stored_pnl
                 calc_pct = stored_pct
+            elif sold_matched_qty > 1e-8 and cost_of_sold > 0:
+                calc_pnl = round((sold_matched_qty * price) - cost_of_sold, 4)
+                calc_pct = round((calc_pnl / cost_of_sold) * 100.0, 2)
             else:
                 calc_pnl = 0.0
                 calc_pct = 0.0

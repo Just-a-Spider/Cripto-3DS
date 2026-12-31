@@ -5,8 +5,12 @@
 var lastStateData = null;
 var lastPendingTradeState = false;
 
-const urlParams = new URLSearchParams(window.location.search);
-var authPin = urlParams.get("pin") || localStorage.getItem("cripto_auth_pin") || "";
+// Optional auto-login link: /web#pin=1234 (a URL fragment is never sent to the server or logged)
+const hashParams = new URLSearchParams(window.location.hash.slice(1));
+var authPin = hashParams.get("pin") || localStorage.getItem("cripto_auth_pin") || "";
+if (hashParams.has("pin")) {
+    history.replaceState(null, "", window.location.pathname);
+}
 
 function getHost() {
     return window.location.host ? window.location.host : "127.0.0.1:7344";
@@ -19,11 +23,7 @@ function getApiBase() {
 function getWsUrl() {
     const host = getHost();
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    let url = window.location.protocol === "file:" ? "ws://127.0.0.1:7344/ws" : protocol + "//" + host + "/ws";
-    if (authPin) {
-        url += `?pin=${encodeURIComponent(authPin)}`;
-    }
-    return url;
+    return window.location.protocol === "file:" ? "ws://127.0.0.1:7344/ws" : protocol + "//" + host + "/ws";
 }
 
 async function submitPin(autoPin = null) {
@@ -39,7 +39,10 @@ async function submitPin(autoPin = null) {
             document.getElementById("main-app").style.display = "block";
             initApp();
         } else {
-            document.getElementById("pin-error").style.display = "block";
+            const errEl = document.getElementById("pin-error");
+            errEl.innerText = res.status === 429 ? "Too many wrong PINs. Try again in 5 minutes." : "Invalid PIN!";
+            showPinModal();
+            errEl.style.display = "block";
             try { localStorage.removeItem("cripto_auth_pin"); } catch(e) {}
             authPin = "";
         }
@@ -55,34 +58,85 @@ function initApp() {
         document.getElementById("secret-key").placeholder = "•••••••••••••••• (Saved)";
     }
 
-    // Connect WebSocket
-    const wsUrl = getWsUrl();
-    const ws = new WebSocket(wsUrl);
-
-    ws.onopen = () => {
-        document.getElementById("ws-status").style.color = "var(--green)";
-        document.getElementById("ws-status").innerText = "[LIVE WS]";
-    };
-
-    ws.onmessage = (event) => {
-        const data = JSON.parse(event.data);
-        updateUI(data);
-    };
-
-    ws.onclose = () => {
-        document.getElementById("ws-status").style.color = "var(--red)";
-        document.getElementById("ws-status").innerText = "[RECONNECTING...]";
-        setTimeout(() => location.reload(), 3000);
-    };
-    
+    connectWebSocket();
     fetchSymbols();
     fetchTrades();
+}
+
+function showPinModal() {
+    document.getElementById("main-app").style.display = "none";
+    document.getElementById("pin-modal").style.display = "";
+}
+
+let activeSocket = null;
+let reconnectTimer = null;
+let reconnectDelay = 1000;
+const MAX_RECONNECT_DELAY = 30000;
+
+function setWsStatus(text, color) {
+    const el = document.getElementById("ws-status");
+    el.style.color = color;
+    el.innerText = text;
+}
+
+function connectWebSocket() {
+    clearTimeout(reconnectTimer);
+    if (activeSocket) {
+        activeSocket.onclose = null;
+        activeSocket.close();
+    }
+    const ws = new WebSocket(getWsUrl());
+    activeSocket = ws;
+    let receivedState = false;
+
+    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", pin: authPin }));
+
+    ws.onmessage = (event) => {
+        if (!receivedState) {
+            receivedState = true;
+            reconnectDelay = 1000;
+            setWsStatus("[LIVE WS]", "var(--green)");
+        }
+        updateUI(JSON.parse(event.data));
+    };
+
+    ws.onclose = (event) => {
+        if (event.code === 1008) {
+            // PIN rejected: retrying would only trigger the lockout
+            setWsStatus("[LOCKED]", "var(--red)");
+            showPinModal();
+            return;
+        }
+        setWsStatus("[RECONNECTING...]", "var(--red)");
+        reconnectTimer = setTimeout(connectWebSocket, reconnectDelay);
+        reconnectDelay = Math.min(MAX_RECONNECT_DELAY, reconnectDelay * 2);
+    };
+}
+
+function setText(el, text) {
+    if (el.innerText !== text) el.innerText = text;
+}
+
+// Rebuilds a list only when its set of rows changes. Values are then updated in place, so a
+// price tick can never replace a BUY/SELL button between mouse-down and mouse-up.
+function syncRows(container, rows, buildHtml, updateRow) {
+    const signature = rows.map(r => r.key).join("|");
+    if (container.dataset.signature !== signature) {
+        container.dataset.signature = signature;
+        container.innerHTML = rows.map(buildHtml).join("");
+    }
+    rows.forEach((row, i) => updateRow(container.children[i], row));
 }
 
 function updateUI(data) {
     lastStateData = data;
     document.getElementById("mode-text").innerText = data.testnet ? "TESTNET" : "REAL";
     
+    const usage = Object.entries((data.ai_usage && data.ai_usage.models) || {});
+    setText(document.getElementById("ai-usage"), usage.length
+        ? "| AI today: " + usage.map(([m, u]) => `${m} ${u.used}/${u.limit}${u.exhausted ? " (used up)" : ""}`).join(", ")
+        : "");
+
     const statusEl = document.getElementById("bot-status");
     statusEl.innerText = data.is_active ? "ACTIVE" : "PAUSED";
     statusEl.className = "badge " + (data.is_active ? "badge-active" : "badge-paused");
@@ -94,40 +148,37 @@ function updateUI(data) {
         dcaBadge.className = "badge " + (dcaOn ? "badge-active" : "badge-paused");
     }
     
-    let listHtml = "";
-    for (const pair of data.favorite_pairs) {
-        const price = data.prices[pair];
-        const ind = (data.indicators && data.indicators[pair]) || { rsi: 50.0, pct_b: 0.5 };
-        
-        let rsiClass = "rsi-neutral";
-        if (ind.rsi <= (data.strategies.rsi_threshold || 30)) rsiClass = "rsi-oversold";
-        else if (ind.rsi >= 70) rsiClass = "rsi-overbought";
-
-        const buyBtn = `<button class="btn btn-green" style="padding: 2px 8px; font-size: 0.72rem; margin-left: 8px; flex:0 0 auto; min-width:auto;" onclick="openManualBuyModal('${pair}', ${price})">BUY</button>`;
-
-        listHtml += `
+    const watchlist = document.getElementById("watchlist");
+    if (data.favorite_pairs.length === 0) {
+        delete watchlist.dataset.signature;
+        watchlist.innerHTML = "<div>No favorites set.</div>";
+    } else {
+        syncRows(watchlist, data.favorite_pairs.map(pair => ({ key: pair })), ({ key: pair }) => `
             <div class="price-item">
                 <div style="display:flex; align-items:center;">
                     <span style="font-weight:bold;">${pair}</span>
-                    <span class="rsi-pill ${rsiClass}" style="margin-left:10px;">RSI ${ind.rsi}</span>
-                    <span class="bb-pill">%B ${ind.pct_b}</span>
-                    ${buyBtn}
+                    <span class="rsi-pill" style="margin-left:10px;"></span>
+                    <span class="bb-pill"></span>
+                    <button class="btn btn-green" style="padding: 2px 8px; font-size: 0.72rem; margin-left: 8px; flex:0 0 auto; min-width:auto;" onclick="openManualBuyModal('${pair}', lastStateData.prices['${pair}'])">BUY</button>
                 </div>
-                <strong>$${price ? price.toLocaleString() : "---"}</strong>
-            </div>
-        `;
+                <strong></strong>
+            </div>`, (el, { key: pair }) => {
+            const price = data.prices[pair];
+            const ind = (data.indicators && data.indicators[pair]) || { rsi: 50.0, pct_b: 0.5 };
+            let rsiClass = "rsi-neutral";
+            if (ind.rsi <= (data.strategies.rsi_threshold || 30)) rsiClass = "rsi-oversold";
+            else if (ind.rsi >= 70) rsiClass = "rsi-overbought";
+            const rsiEl = el.querySelector(".rsi-pill");
+            rsiEl.className = "rsi-pill " + rsiClass;
+            setText(rsiEl, `RSI ${ind.rsi}`);
+            setText(el.querySelector(".bb-pill"), `%B ${ind.pct_b}`);
+            setText(el.querySelector("strong"), `$${price ? price.toLocaleString() : "---"}`);
+        });
     }
-    document.getElementById("watchlist").innerHTML = listHtml || "<div>No favorites set.</div>";
 
     // Update Portfolio
     if (data.portfolio) {
         let totalValue = data.usdt_balance || 0;
-        let portHtml = "";
-        
-        if (data.usdt_balance > 0) {
-            portHtml += `<div class="price-item"><span>USDT</span><strong>$${data.usdt_balance.toFixed(2)}</strong></div>`;
-        }
-
         let assets = [];
         for (const [asset, amount] of Object.entries(data.portfolio)) {
             if (asset === "USDT" || amount <= 0) continue;
@@ -140,20 +191,28 @@ function updateUI(data) {
         
         assets.sort((a, b) => b.val - a.val);
         
-        assets.slice(0, 10).forEach(a => {
-            const sellBtn = a.val >= 0.50 ? `<button class="btn btn-red" style="padding: 2px 8px; font-size: 0.72rem; margin-left: 8px;" onclick="openManualSellModal('${a.asset}', ${a.amount}, ${a.val}, ${a.price})">SELL</button>` : "";
-            portHtml += `
-                <div class="price-item" style="display:flex; justify-content:space-between; align-items:center;">
-                    <span>${a.asset} <small>(${a.amount})</small></span>
+        const rows = assets.slice(0, 10).map(a => ({ ...a, sellable: a.val >= 0.50, key: a.asset + (a.val >= 0.50 ? ":s" : "") }));
+        if (data.usdt_balance > 0) rows.unshift({ key: "USDT", asset: "USDT", val: data.usdt_balance });
+        if (assets.length > 10) rows.push({ key: "more:" + (assets.length - 10), more: assets.length - 10 });
+
+        const portfolioList = document.getElementById("portfolio-list");
+        if (rows.length === 0) {
+            delete portfolioList.dataset.signature;
+            portfolioList.innerHTML = "<div>No assets found.</div>";
+        } else {
+            syncRows(portfolioList, rows, row => row.more
+                ? `<div style="text-align:center; font-size: 0.8rem; margin-top:10px; color:var(--accent)">+ ${row.more} other assets</div>`
+                : `<div class="price-item" style="display:flex; justify-content:space-between; align-items:center;">
+                    <span>${row.asset} <small></small></span>
                     <div style="display:flex; align-items:center;">
-                        <strong>$${a.val.toFixed(2)}</strong>
-                        ${sellBtn}
+                        <strong></strong>
+                        ${row.sellable ? `<button class="btn btn-red" style="padding: 2px 8px; font-size: 0.72rem; margin-left: 8px;" onclick="openSellFor('${row.asset}')">SELL</button>` : ""}
                     </div>
-                </div>`;
-        });
-        
-        if (assets.length > 10) {
-            portHtml += `<div style="text-align:center; font-size: 0.8rem; margin-top:10px; color:var(--accent)">+ ${assets.length - 10} other assets</div>`;
+                </div>`, (el, row) => {
+                if (row.more) return;
+                if (row.asset !== "USDT") setText(el.querySelector("small"), `(${row.amount})`);
+                setText(el.querySelector("strong"), `$${row.val.toFixed(2)}`);
+            });
         }
 
         let usdt = data.usdt_balance || 0;
@@ -162,7 +221,6 @@ function updateUI(data) {
         document.getElementById("total-portfolio-value").innerText = `$${totalValue.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})}`;
         document.getElementById("assets-value").innerText = `$${assetsValue.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})}`;
         document.getElementById("usdt-available").innerText = `$${usdt.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})}`;
-        document.getElementById("portfolio-list").innerHTML = portHtml || "<div>No assets found.</div>";
     }
 
     const tradeContainer = document.getElementById("trade-container");
@@ -215,8 +273,8 @@ function updateUI(data) {
                     ${aiCard}
                     <p style="font-weight: bold; color: var(--yellow);">Expires in <span id="trade-timer-${t.id}">${t.timeout_sec}</span>s...</p>
                     <div style="margin-top: 15px; display: flex; gap: 10px; justify-content: center;">
-                        <button class="btn btn-green" onclick="decideTrade(true)">APPROVE</button>
-                        <button class="btn btn-red" onclick="decideTrade(false)">REJECT</button>
+                        <button class="btn btn-green" onclick="decideTrade(true, ${t.id})">APPROVE</button>
+                        <button class="btn btn-red" onclick="decideTrade(false, ${t.id})">REJECT</button>
                     </div>
                 </div>
             `;
@@ -235,22 +293,29 @@ function updateUI(data) {
 
     if (data.logs) {
         const term = document.getElementById("terminal-logs");
-        if (term) {
-            let html = "";
-            data.logs.forEach(log => {
-                let cls = "";
-                if (log.includes("[ERROR]")) cls = "log-error";
-                if (log.includes("[WARNING]")) cls = "log-warn";
-                html += `<div class="${cls}">${log}</div>`;
-            });
-            
+        const signature = data.logs.length + "|" + (data.logs[data.logs.length - 1] || "");
+        if (term && term.dataset.signature !== signature) {
+            term.dataset.signature = signature;
             const isScrolledToBottom = term.scrollHeight - term.clientHeight <= term.scrollTop + 20;
-            term.innerHTML = html;
+            // textContent, not innerHTML: log lines can carry text from news feeds and AI replies
+            term.replaceChildren(...data.logs.map(log => {
+                const line = document.createElement("div");
+                if (log.includes("[ERROR]")) line.className = "log-error";
+                if (log.includes("[WARNING]")) line.className = "log-warn";
+                line.textContent = log;
+                return line;
+            }));
             if (isScrolledToBottom) {
                 term.scrollTop = term.scrollHeight;
             }
         }
     }
+}
+
+function openSellFor(asset) {
+    const amount = lastStateData.portfolio[asset] || 0;
+    const price = lastStateData.prices[asset + "USDT"] || 0;
+    openManualSellModal(asset, amount, amount * price, price);
 }
 
 function renderAssetPerformance(assetPerf) {
@@ -397,7 +462,7 @@ async function runTestSuite() {
         if (data.status === "success") {
             alert(`[SUCCESS] TEST SUITE PASSED!\nExecuted ${data.passed} tests cleanly in ${data.duration}s!`);
         } else {
-            alert(`[FAILED] TEST SUITE FAILED (Exit Code ${data.exit_code}):\n${data.log.slice(-300)}`);
+            alert(`[FAILED] TEST SUITE FAILED (Exit Code ${data.exit_code}):\n${(data.log || data.message || "").slice(-300)}`);
         }
     } catch(e) {
         alert("[ERROR] Error running test suite: " + e.message);

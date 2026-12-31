@@ -182,6 +182,8 @@ async function saveConfig() {
             alert("Error saving settings (" + res.status + "): " + (errData.detail || errData.message || "Request failed"));
             return;
         }
+        authPin = body.auth_pin.trim();
+        try { localStorage.setItem("cripto_auth_pin", authPin); } catch (e) {}
         const resState = await fetch(getApiBase() + "/api/state", { headers: { "X-Auth-PIN": authPin } });
         if (resState.ok) {
             lastStateData = await resState.json();
@@ -207,6 +209,7 @@ async function testDiscordBot() {
         secret_key: document.getElementById("secret-key").value,
         favorite_pairs: currentPairs.join(","),
         testnet: document.getElementById("testnet-mode").checked,
+        dca_enabled: document.getElementById("dca-enabled").checked,
         dca_interval: parseInt(document.getElementById("dca-interval").value) || 3600,
         rsi_threshold: parseFloat(document.getElementById("rsi-threshold").value) || 30.0,
         tp_percent: isNaN(parseFloat(document.getElementById("tp-percent").value)) ? 5.0 : parseFloat(document.getElementById("tp-percent").value),
@@ -243,6 +246,8 @@ async function testDiscordBot() {
             alert("[FAILED] Could not save settings prior to bot test.");
             return;
         }
+        authPin = body.auth_pin.trim();
+        try { localStorage.setItem("cripto_auth_pin", authPin); } catch (e) {}
 
         const resTest = await fetch(getApiBase() + "/api/discord/test", {
             method: "POST",

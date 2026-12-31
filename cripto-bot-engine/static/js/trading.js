@@ -18,14 +18,21 @@ async function toggleDcaViaBadge() {
     await toggleDca();
 }
 
-async function decideTrade(approved) {
+async function decideTrade(approved, tradeId = null) {
     const overrideInput = document.getElementById("override-trade-amount");
     let url = getApiBase() + "/api/trade/decide?approved=" + approved;
+    if (tradeId !== null) {
+        url += "&trade_id=" + tradeId;
+    }
     if (overrideInput && approved) {
         url += "&override_usdt=" + overrideInput.value;
     }
     try {
-        await fetch(url, { method: "POST", headers: { "X-Auth-PIN": authPin } });
+        const res = await fetch(url, { method: "POST", headers: { "X-Auth-PIN": authPin } });
+        const data = await res.json();
+        if (data.status === "blocked" || data.status === "error") {
+            alert("[NOT EXECUTED] " + (data.reason || data.message));
+        }
         setTimeout(fetchTrades, 400);
     } catch(e) {
         console.error(e);

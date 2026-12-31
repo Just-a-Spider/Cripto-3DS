@@ -16,8 +16,7 @@ class ConnectionManager:
         self._pending_broadcast: bool = False
         self._broadcast_task: asyncio.Task | None = None
 
-    async def connect(self, websocket: WebSocket):
-        await websocket.accept()
+    def register(self, websocket: WebSocket):
         self.active_connections.add(websocket)
 
     def disconnect(self, websocket: WebSocket):

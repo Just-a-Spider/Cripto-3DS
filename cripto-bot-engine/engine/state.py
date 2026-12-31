@@ -35,10 +35,13 @@ env_candidates = [
     "testnet.env",
     "config.env",
 ]
-for ec in env_candidates:
+# Tests set CRIPTO_SKIP_DOTENV so they never read real credentials
+for ec in env_candidates if not os.getenv("CRIPTO_SKIP_DOTENV") else []:
     if os.path.exists(ec):
         load_dotenv(ec)
         break
+
+from engine.ai_quota import ai_quota  # noqa: E402  (reads its limits from the env loaded above)
 
 BINANCE_API_KEY = os.getenv("BINANCE_API_KEY", "")
 BINANCE_SECRET_KEY = os.getenv("BINANCE_SECRET_KEY", "")
@@ -237,6 +240,18 @@ class BotState:
     def clear_pending_trades(self):
         self.pending_trades.clear()
 
+    def seed_cost_bases_from_ledger(self, analysis: dict[str, Any]):
+        """
+        Fills cost bases from the local ledger without overriding exchange-derived ones: the ledger
+        can hold lots already sold outside the bot. It is authoritative only without API keys.
+        """
+        simulated = self.binance_client is None and not self.api_key
+        for pair, data in analysis.get("assets", {}).items():
+            basis = data.get("current_cost_basis", 0.0)
+            if data.get("current_position_qty", 0.0) > 0 and basis > 0:
+                if simulated or not self.cost_bases.get(pair):
+                    self.cost_bases[pair] = basis
+
     def sync_favorite_prices(self):
         for pair in self.favorite_pairs:
             if pair not in self.prices:
@@ -300,6 +315,7 @@ class BotState:
             "discord_webhook_url": self.discord_webhook_url,
             "has_discord_bot": bool(self.discord_bot_token and self.discord_channel_id),
             "discord_channel_id": self.discord_channel_id,
+            "ai_usage": ai_quota.snapshot(),
             "ai_provider": self.ai_provider,
             "ai_model": self.ai_model,
             "has_ai": self.has_ai,

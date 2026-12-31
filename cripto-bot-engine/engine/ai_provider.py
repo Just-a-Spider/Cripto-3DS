@@ -6,6 +6,8 @@ from typing import Any, Dict, List, Optional, Union
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
+from engine.ai_quota import QuotaExceeded, ai_quota
+
 logger = logging.getLogger("CriptoBotEngine")
 
 SUPPORTED_PROVIDERS: dict[str, dict[str, Any]] = {
@@ -129,7 +131,9 @@ def get_chat_model(
     api_key: str | None = None,
     base_url: str | None = None,
     temperature: float = 0.2,
-    max_tokens: int = 600
+    max_tokens: int = 2048,
+    json_mode: bool = False,
+    json_schema: dict[str, Any] | None = None
 ) -> BaseChatModel | None:
     """
     Factory function instantiating a LangChain BaseChatModel for the requested provider.
@@ -153,8 +157,12 @@ def get_chat_model(
             return ChatGoogleGenerativeAI(
                 model=target_model,
                 google_api_key=key,
-                temperature=temperature,
-                max_output_tokens=max_tokens
+                # No temperature: Gemini 3.5+ ignores it and future models reject it
+                max_output_tokens=max_tokens,
+                max_retries=1,  # The library default of 6 would spend the free quota invisibly
+                timeout=30,
+                response_mime_type="application/json" if json_mode else None,
+                response_schema=json_schema if json_mode else None
             )
 
         elif prov == "openai":
@@ -320,6 +328,37 @@ def extract_text_from_ai_message(content: Any) -> str:
     return raw_text
 
 
+async def invoke_in_order(candidates: list[tuple[str | None, str | None, Any]], messages: list[BaseMessage]) -> Any:
+    """
+    Tries each model once, in order. Every Google attempt is booked against the free-tier budget
+    first, so an outage or a 429 can no longer burn a day of requests in hidden retries.
+    """
+    last_error: Exception = RuntimeError("No AI model is configured.")
+    tried = set()
+    for provider, model, llm in candidates:
+        if llm is None or (provider, model) in tried:
+            continue
+        tried.add((provider, model))
+        budgeted = (provider or "google").strip().lower() == "google"
+        name = model or SUPPORTED_PROVIDERS["google"]["default_model"]
+        try:
+            if budgeted:
+                ai_quota.acquire(name)
+            return await llm.ainvoke(messages)
+        except QuotaExceeded as e:
+            logger.info(f"AI request skipped, {e}")
+            last_error = e
+        except Exception as e:
+            logger.warning(f"AI model {model} failed: {str(e)[:300]}")
+            if budgeted:
+                ai_quota.record_error(name, e)
+            last_error = e
+        finally:
+            if budgeted:
+                await ai_quota.save()
+    raise last_error
+
+
 async def execute_ai_completion(
     prompt: str,
     system_instruction: str = "",
@@ -332,7 +371,8 @@ async def execute_ai_completion(
     fallback_model: str | None = None,
     fallback_api_key: str | None = None,
     temperature: float = 0.2,
-    max_tokens: int = 600
+    max_tokens: int = 2048,
+    json_schema: dict[str, Any] | None = None
 ) -> str | None:
     """
     Executes an async completion through LangChain with automatic fallback chain failover.
@@ -343,7 +383,9 @@ async def execute_ai_completion(
         api_key=api_key,
         base_url=base_url,
         temperature=temperature,
-        max_tokens=max_tokens
+        max_tokens=max_tokens,
+        json_mode=json_mode,
+        json_schema=json_schema
     )
 
     fallback = None
@@ -353,20 +395,14 @@ async def execute_ai_completion(
             model_name=fallback_model,
             api_key=fallback_api_key,
             temperature=temperature,
-            max_tokens=max_tokens
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+            json_schema=json_schema
         )
 
     if not primary and not fallback:
         logger.warning("No valid primary or fallback AI models available for completion.")
         return None
-
-    executable_model: BaseChatModel = primary or fallback # type: ignore
-    if primary and fallback and primary != fallback:
-        try:
-            executable_model = primary.with_fallbacks([fallback])
-        except Exception as e:
-            logger.warning(f"Could not build LangChain with_fallbacks chain: {e}. Using primary directly.")
-            executable_model = primary
 
     messages: list[BaseMessage] = []
     if system_instruction:
@@ -378,18 +414,12 @@ async def execute_ai_completion(
     messages.append(HumanMessage(content=prompt_text))
 
     try:
-        response = await executable_model.ainvoke(messages)
+        response = await invoke_in_order(
+            [(provider, model, primary), (fallback_provider, fallback_model, fallback)], messages
+        )
         return extract_text_from_ai_message(response)
     except Exception as e:
-        logger.warning(f"LangChain completion execution failed: {e}")
-        # If primary failed and wasn't wrapped with fallback, try fallback manually
-        if primary and fallback:
-            try:
-                logger.info("Attempting manual execution on secondary fallback model...")
-                fb_res = await fallback.ainvoke(messages)
-                return extract_text_from_ai_message(fb_res)
-            except Exception as fb_err:
-                logger.error(f"Fallback model execution also failed: {fb_err}")
+        logger.warning(f"AI completion unavailable: {e}")
         return None
 
 
@@ -423,7 +453,7 @@ async def test_ai_connection(
             SystemMessage(content="You are an automated diagnostic endpoint. Respond concisely."),
             HumanMessage(content="Ping! Respond with 'PONG' and your model identifier.")
         ]
-        res = await model.ainvoke(messages)
+        res = await invoke_in_order([(provider, model_name, model)], messages)
         latency_ms = int((time.time() - start) * 1000)
         reply = extract_text_from_ai_message(res)
         return {
